@@ -10,6 +10,7 @@ TAGS = ["Жахи", "Мережевий кооператив"]                  
 MODEL = "qwen3.5:4b"      # потужніший ПК: "qwen3.5:9b"
 PER_TYPE = 250            # скільки позитивних і скільки негативних брати з гри
 LANGUAGE = "english"
+EXAMPLES = 3              # скільки повних відгуків показувати на тему з кожної гри
 
 CATEGORIES = {
     "gameplay_loop": ("Ігровий цикл", "core loop: scavenging, quotas, objectives, repetitiveness"),
@@ -326,12 +327,13 @@ def statistics(games):
         ratio = p / (p + c) if p + c else 0.5
         stats.append({"cat": cat, "label": label, "share": avg(shares), "impact": avg(impacts),
                       "spread": avg(1.0 if s >= 0.05 else 0.0 for s in shares), "praise": ratio,
-                      "count": len(found),
-                      "kind": "козир" if ratio > 0.65 else "гігієна" if ratio < 0.35 else "поле битви"})
+                      "count": len(found)})
     max_share = max((s["share"] for s in stats), default=0) or 1
     max_impact = max((s["impact"] for s in stats), default=0) or 1
     for s in stats:
-        s["priority"] = round(100 * (0.5 * s["share"] / max_share + 0.2 * s["spread"] + 0.3 * s["impact"] / max_impact))
+        score = 0.5 * s["share"] / max_share + 0.3 * s["impact"] / max_impact
+        # для однієї гри "поширеність між іграми" не має сенсу
+        s["priority"] = round(100 * (score + 0.2 * s["spread"] if len(games) > 1 else score / 0.8))
     return sorted(stats, key=lambda s: -s["priority"])
 
 
@@ -343,59 +345,125 @@ def tops(games, themes, sentiment):
                 theme = themes.get((a["category"], a["sentiment"], a["detail"]))
                 if theme and a["sentiment"] == sentiment:
                     t = found.setdefault((a["category"], theme), {})
-                    t.setdefault(appid, {})[rid] = a["quote"]
+                    t.setdefault(appid, {}).setdefault(rid, []).append(a["quote"])
     result = []
     for (cat, theme), by_game in found.items():
         result.append({"theme": theme, "label": CATEGORIES[cat][0],
                        "share": sum(share(games[a], set(ids)) for a, ids in by_game.items()) / len(games),
                        "count": sum(len(v) for v in by_game.values()), "games": len(by_game),
-                       "quotes": [(GAMES[a], q) for a, ids in by_game.items() for q in list(ids.values())[:2]]})
+                       "examples": [(GAMES[a], games[a]["reviews"][rid]["text"], quotes)
+                                    for a, ids in by_game.items() for rid, quotes in list(ids.items())[:EXAMPLES]]})
     return sorted(result, key=lambda x: (-x["share"], -x["count"]))[:20]
 
 
 # ---------- Звіт ----------
-def report(db, model, games, themes, sort):
-    esc = html.escape
-    stats = statistics(games)
+def readable(text):
+    """Весь відгук без службових тегів Steam і посилань, але зі збереженими абзацами."""
+    text = re.sub(r"\[/?[a-z0-9*]+(=[^\]]*)?\]", " ", text, flags=re.I)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[^\S\n]+", " ", text.replace("\r", ""))
+    return re.sub(r"\n\s*\n\s*", "\n\n", text).strip()
+
+
+def highlight(text, quotes):
+    """HTML усього відгуку з виділеними фрагментами. Розділові знаки та регістр не заважають пошуку."""
+    letters, where = [], []
+    for i, char in enumerate(text):
+        for c in char.lower():
+            if c.isalnum():
+                letters.append(c)
+                where.append(i)
+    source, spans = "".join(letters), []
+    for quote in quotes:
+        q = norm(quote)
+        start = source.find(q) if q else -1
+        if start >= 0:
+            spans.append((where[start], where[start + len(q) - 1] + 1))
+    out, last = [], 0
+    for a, b in sorted(spans):
+        a = max(a, last)
+        if b > a:
+            out.append(html.escape(text[last:a]) + "<mark>" + html.escape(text[a:b]) + "</mark>")
+            last = b
+    return "".join(out) + html.escape(text[last:])
+
+
+def review_card(game, raw, quotes):
+    note = "<div class=note>Модель проаналізувала лише перші 3500 символів.</div>" if len(clean(raw)) > 3500 else ""
+    return (f"<div class=review><div class=game>{html.escape(game)}</div>"
+            f"<div class=text>{highlight(readable(raw), quotes)}</div>{note}</div>")
+
+
+def top_table(items, total_games):
+    if not items:
+        return "<p>Замало даних для топу.</p>"
+    many = total_games > 1
+    body = "".join(
+        f"<tbody class=item><tr><td>{n}</td><td><button type=button class=more aria-expanded=false>"
+        f"{html.escape(x['theme'])}</button></td><td>{html.escape(x['label'])}</td><td>{x['share']:.1%}</td>"
+        f"<td>{x['count']}</td>" + (f"<td>{x['games']}/{total_games}</td>" if many else "")
+        + f"</tr><tr hidden><td colspan={6 if many else 5}>"
+        + "".join(review_card(*e) for e in x["examples"]) + "</td></tr></tbody>"
+        for n, x in enumerate(items, 1))
+    return ("<div class=wrap><table class=top><thead><tr><th>#</th><th>Рішення (натисніть для відгуків)</th>"
+            "<th>Категорія</th><th>Частка</th><th>Відгуків</th>" + ("<th>Ігор</th>" if many else "")
+            + f"</tr></thead>{body}</table></div>")
+
+
+def section(anchor, title, games, themes):
+    """Один блок звіту: або всі ігри разом, або одна гра."""
     rows = "".join(
-        f"<tr><td>{esc(s['label'])}{' <small>(мало даних)</small>' if s['count'] < 10 else ''}</td>"
+        f"<tr><td>{html.escape(s['label'])}{' <small>(мало даних)</small>' if s['count'] < 10 else ''}</td>"
         f"<td><div class=bar><i style='width:{s['priority']}%'></i></div> <b>{s['priority']}</b></td>"
-        f"<td>{s['share']:.0%}</td><td>{s['praise']:.0%}</td><td>{s['kind']}</td><td>{s['count']}</td></tr>"
-        for s in stats)
-
-    def top_table(items):
-        if not items:
-            return "<p>Замало даних для топу.</p>"
-        body = "".join(
-            f"<tr><td>{n}</td><td><details><summary>{esc(x['theme'])}</summary>"
-            + "".join(f"<blockquote>{esc(q)} <small>{esc(g)}</small></blockquote>" for g, q in x["quotes"])
-            + f"</details></td><td>{esc(x['label'])}</td><td>{x['share']:.1%}</td><td>{x['count']}</td>"
-              f"<td>{x['games']}/{len(games)}</td></tr>" for n, x in enumerate(items, 1))
-        return ("<div class=wrap><table class=top><tr><th>#</th><th>Рішення (натисніть для цитат)</th><th>Категорія</th>"
-                f"<th>Частка</th><th>Відгуків</th><th>Ігор</th></tr>{body}</table></div>")
-
+        f"<td>{s['share']:.0%}</td><td>{s['praise']:.0%}</td><td>{s['count']}</td></tr>"
+        for s in statistics(games))
     info = "".join(
-        f"<li>{esc(GAMES[a])}: розібрано {len(g['reviews'])} відгуків, корисних "
+        f"<li>{html.escape(GAMES[a])}: розібрано {len(g['reviews'])} відгуків, корисних "
         f"{sum(g['useful'].values())}; відкинуто сумнівних пунктів {sum(r['rejected'] for r in g['reviews'].values())}; "
         f"реально позитивних {g['real'][1]:.0%}</li>" for a, g in games.items())
+    formula = ("50% згадуваність, 20% поширеність між іграми, 30% зв'язок із вердиктом" if len(games) > 1
+               else "62,5% згадуваність, 37,5% зв'язок із вердиктом")
+    return f"""<section id={anchor}><h2>{html.escape(title)}</h2><ul>{info}</ul>
+<h3>Пріоритетність категорій</h3><div class=wrap><table><tr><th>Категорія</th><th>Пріоритет</th><th>Згадують</th>
+<th>Частка похвали*</th><th>Відгуків</th></tr>{rows}</table></div>
+<p><small>*Похвала проти скарг при рівній вазі позитивних і негативних відгуків. Пріоритет відносний у межах
+цього блоку (0–100): {formula}.</small></p>
+<h3>Найкращі рішення</h3>{top_table(tops(games, themes, 'positive'), len(games))}
+<h3>Найгірші рішення</h3>{top_table(tops(games, themes, 'negative'), len(games))}</section>"""
+
+
+def report(db, model, games, themes, sort, write_csv=True):
+    esc = html.escape
+    blocks = [("all", "Зведена статистика (всі ігри)", games)]
+    blocks += [(f"g{a}", GAMES[a], {a: g}) for a, g in games.items()]
+    nav = "".join(f"<a href=#{anchor}>{esc('Зведено' if anchor == 'all' else title)}</a>"
+                  for anchor, title, _ in blocks)
+    body = "".join(section(anchor, title, subset, themes) for anchor, title, subset in blocks)
     page = f"""<!doctype html><html lang=uk><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Аналіз відгуків Steam</title><style>
-body{{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:auto;padding:16px}}table{{border-collapse:collapse;width:100%}}
-td,th{{border-bottom:1px solid #ddd;padding:6px;text-align:left;vertical-align:top}}.wrap{{overflow-x:auto}}
-.bar{{display:inline-block;width:90px;height:9px;background:#eee}}.bar i{{display:block;height:9px;background:#3b6fd8}}
-blockquote{{margin:6px 0;color:#555}}</style>
-<h1>{esc(' + '.join(TAGS))}</h1><p>Модель: {esc(model)}. Мова відгуків: {LANGUAGE}. Вибірка: {sort}.</p><ul>{info}</ul>
-<p><b>Увага:</b> {len(games)} гри — це приклад, а не весь жанр. Відгуки показують, що гравці обговорюють, а не ринковий попит.</p>
-<h2>Пріоритетність категорій</h2><div class=wrap><table><tr><th>Категорія</th><th>Пріоритет</th><th>Згадують</th>
-<th>Частка похвали*</th><th>Тип</th><th>Відгуків</th></tr>{rows}</table></div>
-<p><small>*Похвала проти скарг при рівній вазі позитивних і негативних відгуків. Пріоритет відносний (0–100):
-50% згадуваність, 20% поширеність між іграми, 30% зв'язок із вердиктом.</small></p>
-<p>Показати топ: <select id=n><option>5<option selected>10<option>15<option>20</select></p>
-<h2>Найкращі рішення</h2>{top_table(tops(games, themes, 'positive'))}
-<h2>Найгірші рішення</h2>{top_table(tops(games, themes, 'negative'))}
-<script>const n=document.getElementById('n');function f(){{document.querySelectorAll('table.top').forEach(t=>
-[...t.rows].slice(1).forEach((r,i)=>r.hidden=i>=+n.value))}}n.onchange=f;f()</script></html>"""
+body{{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:auto;padding:16px;background:#fff;color:#1c1c1c}}
+table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #ddd;padding:6px;text-align:left;vertical-align:top}}
+.wrap{{overflow-x:auto}}.bar{{display:inline-block;width:90px;height:9px;background:#eee}}.bar i{{display:block;height:9px;background:#3b6fd8}}
+nav{{position:sticky;top:0;background:#fff;border-bottom:2px solid #1f3a5f;padding:8px 0;display:flex;flex-wrap:wrap;gap:16px}}
+section{{border:1px solid #ccd;border-radius:8px;padding:0 14px 14px;margin:20px 0;scroll-margin-top:90px}}
+button.more{{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}}
+button.more::before{{content:"▸ "}}button.more[aria-expanded=true]::before{{content:"▾ "}}
+.review{{border:1px solid #bbc;border-radius:6px;margin:10px 0;overflow:hidden}}
+.game{{background:#1f3a5f;color:#fff;font-weight:600;font-size:13px;padding:4px 10px}}
+.text{{padding:8px 10px;white-space:pre-wrap;overflow-wrap:anywhere}}mark{{background:#ffe27a;color:inherit}}
+.note{{padding:0 10px 8px;color:#666;font-size:13px}}</style>
+<h1>{esc(' + '.join(TAGS))}</h1><p>Модель: {esc(model)}. Мова відгуків: {LANGUAGE}. Вибірка: {esc(sort)}.</p>
+<p><b>Увага:</b> кількість проаналізованих ігор: {len(games)}. Це приклад, а не весь жанр. Відгуки показують, що гравці
+обговорюють, а не ринковий попит.</p>
+<nav>{nav}<label>Показати топ: <select id=n><option>5<option selected>10<option>15<option>20</select></label></nav>
+{body}
+<script>document.addEventListener('click',e=>{{const b=e.target.closest('button.more');if(!b)return;
+const r=b.closest('tbody').rows[1];r.hidden=!r.hidden;b.setAttribute('aria-expanded',!r.hidden)}});
+const n=document.getElementById('n');function f(){{document.querySelectorAll('table.top').forEach(t=>
+t.querySelectorAll('tbody.item').forEach((x,i)=>x.hidden=i>=+n.value))}}n.onchange=f;f()</script></html>"""
     (OUT / "report.html").write_text(page, encoding="utf-8")
+    if not write_csv:
+        return
 
     # Файл для ручної перевірки якості (відкривається в Excel / Google Sheets)
     everything = [(GAMES[a], rid, r) for a, g in games.items() for rid, r in g["reviews"].items()]
@@ -403,7 +471,10 @@ blockquote{{margin:6px 0;color:#555}}</style>
 
     def safe(s):  # щоб Excel не сприйняв текст відгуку як формулу
         return "'" + s if s.startswith(("=", "+", "-", "@")) else s
-    with open(OUT / "check_quality.csv", "w", newline="", encoding="utf-8-sig") as f:
+    target = OUT / "check_quality.csv"
+    if target.exists():   # не затираємо ваші позначки "так/ні"
+        target = OUT / "check_quality_new.csv"
+    with open(target, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["Гра", "Вердикт", "Відгук", "Що знайшла модель", "Правильно? (так/ні)"])
         for game, _, r in sample:
@@ -418,13 +489,15 @@ def main():
     p.add_argument("--per-type", type=int, default=PER_TYPE)
     p.add_argument("--model", default=MODEL)
     p.add_argument("--sort", choices=["recent", "helpful"], default="recent")
+    p.add_argument("--report-only", action="store_true", help="лише перебудувати звіт зі збережених даних")
     args = p.parse_args()
     per_type = 20 if args.quick else args.per_type
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     OUT.mkdir(exist_ok=True)
-    check_ollama(args.model)
+    if not args.report_only:
+        check_ollama(args.model)
     db = sqlite3.connect(OUT / "data.db")
     db.executescript("""
       CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, appid INT, positive INT, text TEXT, minutes INT);
@@ -432,20 +505,22 @@ def main():
       CREATE TABLE IF NOT EXISTS fetched(key TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS analysis(id TEXT, model TEXT, aspects TEXT, rejected INT, PRIMARY KEY(id, model));
       CREATE TABLE IF NOT EXISTS themes(key TEXT PRIMARY KEY, data TEXT);""")
-    print("1/4 Завантажую відгуки зі Steam")
-    for appid in GAMES:
-        fetch(db, appid, per_type, args.sort)
-    print("2/4 Модель читає відгуки (це найдовший крок; можна перервати й продовжити)")
-    analyse(db, args.model)
+    if not args.report_only:
+        print("1/4 Завантажую відгуки зі Steam")
+        for appid in GAMES:
+            fetch(db, appid, per_type, args.sort)
+        print("2/4 Модель читає відгуки (це найдовший крок; можна перервати й продовжити)")
+        analyse(db, args.model)
     games = load(db, args.model)
     if not games:
-        sys.exit("Немає даних для звіту.")
+        sys.exit("Немає даних для звіту. Якщо ви запускали з --model, вкажіть ту саму модель.")
     print("3/4 Групую схожі думки")
     mentions = [(rid, a["category"], a["sentiment"], a["detail"])
                 for g in games.values() for rid, r in g["reviews"].items() for a in r["aspects"]]
     themes = group_themes(db, args.model, mentions)
     print("4/4 Створюю звіт")
-    report(db, args.model, games, themes, args.sort)
+    saved = db.execute("SELECT key FROM fetched").fetchone()
+    report(db, args.model, games, themes, saved[0].split(":")[1] if saved else args.sort, not args.report_only)
     print(f"Готово. Відкрийте файл: {OUT / 'report.html'}")
 
 
