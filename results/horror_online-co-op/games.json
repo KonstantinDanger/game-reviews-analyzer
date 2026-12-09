@@ -1,0 +1,43 @@
+{
+ "settings": [
+  8,
+  500,
+  [],
+  [],
+  false
+ ],
+ "games": {
+  "739630": {
+   "name": "Phasmophobia",
+   "total": 361832
+  },
+  "1966720": {
+   "name": "Lethal Company",
+   "total": 277082
+  },
+  "381210": {
+   "name": "Dead by Daylight",
+   "total": 266864
+  },
+  "3241660": {
+   "name": "R.E.P.O.",
+   "total": 143883
+  },
+  "239140": {
+   "name": "Dying Light",
+   "total": 100578
+  },
+  "1943950": {
+   "name": "Escape the Backrooms",
+   "total": 47666
+  },
+  "2881650": {
+   "name": "Content Warning",
+   "total": 35747
+  },
+  "493520": {
+   "name": "GTFO",
+   "total": 25876
+  }
+ }
+}

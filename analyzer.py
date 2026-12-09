@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Аналізатор відгуків Steam (прототип). Потрібні лише Python 3.9+ та Ollama."""
-import argparse, csv, hashlib, html, json, os, random, re, sqlite3, sys, time
+import argparse, csv, difflib, hashlib, html, itertools, json, os, random, re, sqlite3, sys, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -11,6 +11,7 @@ MODEL = "qwen3.5:4b"      # потужніший ПК: "qwen3.5:9b"
 PER_TYPE = 250            # скільки позитивних і скільки негативних брати з гри
 LANGUAGE = "english"
 EXAMPLES = 3              # скільки повних відгуків показувати на тему з кожної гри
+MAX_EXAMPLES = 6          # і не більше стількох на тему загалом
 
 CATEGORIES = {
     "gameplay_loop": ("Ігровий цикл", "core loop: scavenging, quotas, objectives, repetitiveness"),
@@ -40,6 +41,10 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 STEAM_PAUSE = float(os.environ.get("STEAM_PAUSE", "1.5"))
 PROMPT_VERSION = "1"
 OUT = Path(__file__).resolve().parent / "results"
+TAGLIST_URL = os.environ.get("TAGLIST_URL", "https://api.steampowered.com/IStoreService/GetTagList/v1/")
+SEARCH_URL = os.environ.get("SEARCH_URL", "https://store.steampowered.com/search/results/")
+REPORT_DIR = OUT          # куди писати звіт (для тегів: окрема підпапка)
+NOTE = ""                 # пояснення у звіті, як підібрано ігри
 
 SYSTEM = """You analyse Steam game reviews for a game developer.
 Extract only concrete, actionable feedback about specific aspects of the game.
@@ -74,12 +79,16 @@ def steam_page(appid, review_type, cursor, sort):
          "languages": [LANGUAGE], "purchase_type": 0, "filter": 1 if sort == "recent" else 0}
     if sort == "helpful":
         q["day_range"] = 0
-    url = STEAM_URL + "?" + urllib.parse.urlencode({"input_json": json.dumps(q)})
+    body = steam_get(STEAM_URL + "?" + urllib.parse.urlencode({"input_json": json.dumps(q)}))
+    return body.get("response", body)
+
+
+def steam_get(url):
     for attempt in range(6):
         try:
             body = http_json(url)
             time.sleep(STEAM_PAUSE)
-            return body.get("response", body)
+            return body
         except urllib.error.HTTPError as e:
             if e.code != 429 and e.code < 500:
                 raise
@@ -93,11 +102,111 @@ def steam_page(appid, review_type, cursor, sort):
     sys.exit("Steam не відповідає. Спробуйте пізніше: уже завантажене збережено.")
 
 
+# ---------- Пошук ігор за тегами ----------
+def tag_ids(names):
+    """Перетворює назви тегів (англійські або українські) на номери Steam."""
+    known = {}
+    for language in ("english", "ukrainian"):
+        body = steam_get(TAGLIST_URL + "?" + urllib.parse.urlencode({"language": language}))
+        for tag in body.get("response", body).get("tags", []):
+            known[tag["name"].casefold()] = int(tag["tagid"])
+    if not known:
+        sys.exit("Steam не повернув список тегів. Можливо, змінився формат.")
+    ids = []
+    for name in names:
+        if name.casefold() not in known:
+            close = difflib.get_close_matches(name.casefold(), known, 5, 0.5)
+            sys.exit(f"Тегу «{name}» не знайдено. Схожі: {', '.join(close) or 'немає'}")
+        ids.append(known[name.casefold()])
+    return ids
+
+
+def search_games(ids, loose, pages=2):
+    """Кандидати з магазину Steam (топ продажів) з усіма вибраними тегами."""
+    found = {}
+    for page in range(pages):
+        query = {"query": "", "start": page * 50, "count": 50, "tags": ",".join(map(str, ids)),
+                 "category1": 998, "filter": "topsellers", "infinite": 1, "l": "english", "cc": "us",
+                 "ignore_preferences": 1}
+        body = steam_get(SEARCH_URL + "?" + urllib.parse.urlencode(query))
+        rows = re.findall(r"<a\b([^>]*data-ds-appid[^>]*)>(.*?)</a>", body.get("results_html", ""), re.S)
+        for attrs, inner in rows:
+            appid = re.search(r'data-ds-appid="(\d+)"', attrs)
+            title = re.search(r'<span class="title">(.*?)</span>', inner, re.S)
+            tags = re.search(r'data-ds-tagids="\[([\d,]*)\]"', attrs)
+            main = {int(x) for x in tags.group(1).split(",") if x} if tags else set()
+            # "основні теги" - ті, що Steam показує в результаті пошуку
+            if appid and title and (loose or set(ids) <= main):
+                found[int(appid.group(1))] = html.unescape(title.group(1).strip())
+        if not rows:
+            break
+    return found
+
+
+def choose_games(names, args, include, exclude):
+    print("Шукаю ігри за тегами (кілька хвилин)")
+    candidates = search_games(tag_ids(names), args.loose)
+    for appid in include:
+        candidates.setdefault(appid, GAMES.get(appid, f"Гра {appid}"))
+    for appid in exclude:
+        candidates.pop(appid, None)
+    if not candidates:
+        sys.exit("Ігор не знайдено. Спробуйте --loose, інші теги або задайте ігри вручну (GAMES).")
+    counted = []
+    for n, (appid, name) in enumerate(candidates.items(), 1):
+        if n % 10 == 0 or n == len(candidates):
+            print(f"  перевіряю кількість відгуків: {n}/{len(candidates)}")
+        try:
+            summary = steam_page(appid, 0, "*", "recent").get("query_summary", {})
+        except urllib.error.HTTPError as e:
+            print(f"  {name}: пропущено (код {e.code})")
+            continue
+        total = int(summary.get("total_positive", 0)) + int(summary.get("total_negative", 0))
+        if appid in include or total >= args.min_reviews:
+            counted.append((appid in include, total, appid, name))
+    counted.sort(reverse=True)
+    return {appid: {"name": name, "total": total} for _, total, appid, name in counted[:args.games]}
+
+
+def prepare_tags(args):
+    """Заповнює GAMES і TAGS для режиму --tags. Список ігор зберігається у games.json."""
+    global REPORT_DIR, NOTE
+    names = [t.strip() for t in args.tags.split(",") if t.strip()]
+    if not names:
+        sys.exit("Вкажіть хоча б один тег.")
+    include = [int(x) for x in re.findall(r"\d+", args.include)]
+    exclude = [int(x) for x in re.findall(r"\d+", args.exclude)]
+    slug = "_".join(sorted(re.sub(r"\W+", "-", n.casefold()).strip("-") for n in names))
+    REPORT_DIR = OUT / slug
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    settings = [args.games, args.min_reviews, include, exclude, args.loose]
+    path = REPORT_DIR / "games.json"
+    saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if args.report_only:
+        if not saved:
+            sys.exit("Для цих тегів ще немає збережених даних. Запустіть без --report-only.")
+    elif not saved or args.refresh or saved["settings"] != settings:
+        saved = {"settings": settings, "games": choose_games(names, args, include, exclude)}
+        if not saved["games"]:
+            sys.exit(f"Немає ігор із {args.min_reviews}+ відгуками. Зменште --min-reviews.")
+        path.write_text(json.dumps(saved, ensure_ascii=False, indent=1), encoding="utf-8")
+    GAMES.clear()
+    GAMES.update({int(k): v["name"] for k, v in saved["games"].items()})
+    TAGS[:] = names
+    NOTE = ("Ігри підібрано автоматично з топу продажів Steam, за кількістю англомовних відгуків. "
+            "Переважають популярні ігри, тому досвід невдалих ігор представлений слабше.")
+    print(f"Ігри для тегів {' + '.join(names)}:")
+    for appid, game in saved["games"].items():
+        print(f"  {appid:>8}  {game['name']}  (англомовних відгуків: {game['total']})")
+
+
 def fetch(db, appid, per_type, sort):
     key = f"{appid}:{sort}:{per_type}:{LANGUAGE}"
-    if db.execute("SELECT 1 FROM fetched WHERE key=?", (key,)).fetchone():
-        print(f"  {GAMES[appid]}: беру збережені відгуки")
-        return
+    for (old,) in db.execute("SELECT key FROM fetched WHERE key LIKE ?", (f"{appid}:%",)).fetchall():
+        _, old_sort, old_count, old_language = old.split(":")
+        if old_sort == sort and old_language == LANGUAGE and int(old_count) >= per_type:
+            print(f"  {GAMES[appid]}: беру збережені відгуки")
+            return
     summary = steam_page(appid, 0, "*", sort).get("query_summary", {})
     total_pos, total_neg = int(summary.get("total_positive", 0)), int(summary.get("total_negative", 0))
     if not total_pos + total_neg:
@@ -247,7 +356,8 @@ def group_themes(db, model, mentions):
 
 
 def group_one(model, cat, sent, details):
-    context = f"These are {sent} player remarks about '{CATEGORIES[cat][1]}' in co-op horror games."
+    context = (f"These are {sent} player remarks about '{CATEGORIES[cat][1]}' "
+               f"in games with Steam tags: {', '.join(TAGS)}.")
     sample = random.Random(1).sample(details, min(150, len(details)))
     found = ask_model(model, context + " Merge them into at most 8 distinct, specific themes. "
                       "Each theme is a short English phrase.", "\n".join(sample),
@@ -348,11 +458,13 @@ def tops(games, themes, sentiment):
                     t.setdefault(appid, {}).setdefault(rid, []).append(a["quote"])
     result = []
     for (cat, theme), by_game in found.items():
+        pools = [[(GAMES[a], games[a]["reviews"][rid]["text"], quotes) for rid, quotes in list(ids.items())[:EXAMPLES]]
+                 for a, ids in by_game.items()]
+        mixed = [x for row in itertools.zip_longest(*pools) for x in row if x]   # по черзі з різних ігор
         result.append({"theme": theme, "label": CATEGORIES[cat][0],
                        "share": sum(share(games[a], set(ids)) for a, ids in by_game.items()) / len(games),
                        "count": sum(len(v) for v in by_game.values()), "games": len(by_game),
-                       "examples": [(GAMES[a], games[a]["reviews"][rid]["text"], quotes)
-                                    for a, ids in by_game.items() for rid, quotes in list(ids.items())[:EXAMPLES]]})
+                       "examples": mixed[:MAX_EXAMPLES]})
     return sorted(result, key=lambda x: (-x["share"], -x["count"]))[:20]
 
 
@@ -454,14 +566,14 @@ button.more::before{{content:"▸ "}}button.more[aria-expanded=true]::before{{co
 .note{{padding:0 10px 8px;color:#666;font-size:13px}}</style>
 <h1>{esc(' + '.join(TAGS))}</h1><p>Модель: {esc(model)}. Мова відгуків: {LANGUAGE}. Вибірка: {esc(sort)}.</p>
 <p><b>Увага:</b> кількість проаналізованих ігор: {len(games)}. Це приклад, а не весь жанр. Відгуки показують, що гравці
-обговорюють, а не ринковий попит.</p>
+обговорюють, а не ринковий попит. {esc(NOTE)}</p>
 <nav>{nav}<label>Показати топ: <select id=n><option>5<option selected>10<option>15<option>20</select></label></nav>
 {body}
 <script>document.addEventListener('click',e=>{{const b=e.target.closest('button.more');if(!b)return;
 const r=b.closest('tbody').rows[1];r.hidden=!r.hidden;b.setAttribute('aria-expanded',!r.hidden)}});
 const n=document.getElementById('n');function f(){{document.querySelectorAll('table.top').forEach(t=>
 t.querySelectorAll('tbody.item').forEach((x,i)=>x.hidden=i>=+n.value))}}n.onchange=f;f()</script></html>"""
-    (OUT / "report.html").write_text(page, encoding="utf-8")
+    (REPORT_DIR / "report.html").write_text(page, encoding="utf-8")
     if not write_csv:
         return
 
@@ -471,9 +583,9 @@ t.querySelectorAll('tbody.item').forEach((x,i)=>x.hidden=i>=+n.value))}}n.onchan
 
     def safe(s):  # щоб Excel не сприйняв текст відгуку як формулу
         return "'" + s if s.startswith(("=", "+", "-", "@")) else s
-    target = OUT / "check_quality.csv"
+    target = REPORT_DIR / "check_quality.csv"
     if target.exists():   # не затираємо ваші позначки "так/ні"
-        target = OUT / "check_quality_new.csv"
+        target = REPORT_DIR / "check_quality_new.csv"
     with open(target, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["Гра", "Вердикт", "Відгук", "Що знайшла модель", "Правильно? (так/ні)"])
@@ -486,18 +598,41 @@ t.querySelectorAll('tbody.item').forEach((x,i)=>x.hidden=i>=+n.value))}}n.onchan
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--quick", action="store_true", help="швидка проба: 20+20 відгуків на гру")
-    p.add_argument("--per-type", type=int, default=PER_TYPE)
+    p.add_argument("--per-type", type=int, help="відгуків кожного типу на гру (типово 250, з --tags 100)")
+    p.add_argument("--tags", help='теги Steam через кому, напр. "Horror, Online Co-Op"')
+    p.add_argument("--games", type=int, default=8, help="скільки ігор підібрати за тегами")
+    p.add_argument("--min-reviews", type=int, default=500, help="мінімум англомовних відгуків у гри")
+    p.add_argument("--include", default="", help="ID ігор, які додати обов'язково, через кому")
+    p.add_argument("--exclude", default="", help="ID ігор, які прибрати, через кому")
+    p.add_argument("--loose", action="store_true", help="не вимагати, щоб теги були серед основних")
+    p.add_argument("--find-only", action="store_true", help="лише показати список ігор")
+    p.add_argument("--refresh", action="store_true", help="підібрати ігри заново")
+    p.add_argument("--yes", action="store_true", help="не перепитувати перед аналізом")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--sort", choices=["recent", "helpful"], default="recent")
     p.add_argument("--report-only", action="store_true", help="лише перебудувати звіт зі збережених даних")
     args = p.parse_args()
-    per_type = 20 if args.quick else args.per_type
+    per_type = 20 if args.quick else args.per_type or (100 if args.tags else PER_TYPE)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     OUT.mkdir(exist_ok=True)
+    if args.find_only and not args.tags:
+        sys.exit('--find-only працює разом із --tags, напр. --tags "Horror, Online Co-Op"')
+    if args.tags:
+        prepare_tags(args)
+        if args.find_only:
+            return
     if not args.report_only:
         check_ollama(args.model)
+        if args.tags and not args.yes:
+            print(f"Буде проаналізовано до {len(GAMES) * per_type * 2} відгуків (раніше розібрані не повторюються).")
+            try:
+                answer = input("Продовжити? (т/н): ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer[:1] not in ("т", "y", "д"):
+                sys.exit("Скасовано.")
     db = sqlite3.connect(OUT / "data.db")
     db.executescript("""
       CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, appid INT, positive INT, text TEXT, minutes INT);
@@ -521,7 +656,7 @@ def main():
     print("4/4 Створюю звіт")
     saved = db.execute("SELECT key FROM fetched").fetchone()
     report(db, args.model, games, themes, saved[0].split(":")[1] if saved else args.sort, not args.report_only)
-    print(f"Готово. Відкрийте файл: {OUT / 'report.html'}")
+    print(f"Готово. Відкрийте файл: {REPORT_DIR / 'report.html'}")
 
 
 if __name__ == "__main__":
